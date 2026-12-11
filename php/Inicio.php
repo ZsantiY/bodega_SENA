@@ -168,7 +168,6 @@ $roleName = $roleLabels[$idRole] ?? 'Usuario';
 
                     <button type="button" class="notification-toggle" id="notificationToggle" aria-label="Notificaciones">
                         🔔
-
                         <span id="notificationBadge" class="notification-badge" style="display: none">
                             0
                         </span>

@@ -1035,7 +1035,7 @@ margin-top: 5px;
 
 .notification-empty {
 text-align: center;
-color: var(--color-texto-secundario;padding:25px 12px;font-size:13px;
+/*color: var(--color-texto-secundario; padding:25px 12px;font-size:13px); */
 }
 
 @media(max-width:760px) {
@@ -1075,4 +1075,21 @@ border-radius: 24px 24px 24px 6px;
 background: rgba(255,255,255,.10);
 font-size: 42px;
 transform: rotate(-3deg);
+}
+.sena-logo {
+    display: flex;
+    justify-content: flex-start;
+    align-items: center;
+    margin-bottom: 30px;
+    position: relative;
+    z-index: 1;
+}
+
+.sena-logo img {
+    width: 105px;
+    height: 105px;
+    object-fit: contain;
+    background: #FFFFFF;
+    padding: 10px;
+    border-radius: 14px;
 }

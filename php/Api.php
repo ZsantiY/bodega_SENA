@@ -1,3 +1,4 @@
+
 <?php
 session_start(); require_once __DIR__.'/conex.php'; header('Content-Type: application/json; charset=utf-8');
 
@@ -75,6 +76,96 @@ function generarAlertasInventario($db)
 $op = $_POST['op'] ?? $_GET['op'] ?? '';
 
 try {
+
+    // CONSULTAR BODEGAS PARA EL REGISTRO PÚBLICO
+    if ($op === 'bodegasPublicas') {
+
+        $wh = $db->query(
+            'SELECT id_bodega, nombre
+            FROM bodegas
+            WHERE activo = 1
+            ORDER BY nombre'
+        )->fetch_all(MYSQLI_ASSOC);
+
+        resp(true, 'Bodegas disponibles', $wh);
+    }
+
+    // REGISTRO PÚBLICO DE INSTRUCTORES
+    if ($op === 'registro') {
+
+        $nombre = trim($_POST['nombre'] ?? '');
+        $apellido = trim($_POST['apellido'] ?? '');
+        $correo = trim($_POST['correo'] ?? '');
+        $programa = trim($_POST['programa'] ?? '');
+        $clave = $_POST['clave'] ?? '';
+        $confirmar = $_POST['confirmar'] ?? '';
+        $bodega = (int) ($_POST['bodega'] ?? 0);
+
+        if (
+            !$nombre ||
+            !$apellido ||
+            !filter_var($correo, FILTER_VALIDATE_EMAIL) ||
+            !$programa ||
+            strlen($clave) < 8 ||
+            $clave !== $confirmar ||
+            $bodega < 1
+        ) {
+            resp(false, 'Verifica los datos. La contraseña debe tener mínimo 8 caracteres y debes completar todos los campos.');
+        }
+
+        // Verificar que la bodega exista y esté activa
+        $wh = $db->prepare(
+            'SELECT id_bodega
+            FROM bodegas
+            WHERE id_bodega = ?
+            AND activo = 1'
+        );
+
+        $wh->bind_param('i', $bodega);
+        $wh->execute();
+
+        if (!$wh->get_result()->fetch_assoc()) {
+            resp(false, 'La bodega seleccionada no es válida.');
+        }
+
+        // Verificar correo existente
+        $exists = $db->prepare(
+            'SELECT id_usuario
+            FROM usuarios
+            WHERE correo = ?'
+        );
+
+        $exists->bind_param('s', $correo);
+        $exists->execute();
+
+        if ($exists->get_result()->fetch_assoc()) {
+            resp(false, 'Este correo ya se encuentra registrado.');
+        }
+
+        // Crear contraseña segura
+        $hash = password_hash($clave, PASSWORD_DEFAULT);
+
+        // Registrar como Instructor (rol 2)
+        $st = $db->prepare(
+            'INSERT INTO usuarios
+            (nombre, apellido, correo, clave, id_rol_fk, id_bodega_fk, programa_formacion)
+            VALUES (?, ?, ?, ?, 2, ?, ?)'
+        );
+
+        $st->bind_param(
+            'ssssis',
+            $nombre,
+            $apellido,
+            $correo,
+            $hash,
+            $bodega,
+            $programa
+        );
+
+        $st->execute();
+
+        resp(true, 'Registro realizado correctamente. Ya puedes iniciar sesión.');
+    }
 
     // INICIAR SESIÓN
     if ($op === 'login') {
@@ -472,6 +563,17 @@ try {
 
         if ($role === 2) {
             $sql .= ' WHERE s.id_usuario_fk = ' . $uid;
+        } elseif ($role === 4) {
+            $stBodega = $db->prepare(
+                'SELECT id_bodega_fk FROM usuarios WHERE id_usuario = ? AND activo = 1'
+            );
+            $stBodega->bind_param('i', $uid);
+            $stBodega->execute();
+            $asignacion = $stBodega->get_result()->fetch_assoc();
+            if (!$asignacion || empty($asignacion['id_bodega_fk'])) {
+                resp(false, 'Tu usuario no tiene una bodega asignada. Contacta al administrador.');
+            }
+            $sql .= ' WHERE s.id_bodega_fk = ' . (int) $asignacion['id_bodega_fk'];
         }
 
         $sql .= ' ORDER BY s.id_solicitud DESC';
@@ -603,20 +705,35 @@ try {
 
         $db->commit();
 
-        $admins = $db->query(
-            'SELECT id_usuario
-            FROM usuarios
-            WHERE activo = 1
-            AND id_rol_fk IN (1, 3)'
-        )->fetch_all(MYSQLI_ASSOC);
+        // Avisar a los encargados de la bodega seleccionada.
+        $destinos = $db->prepare(
+            'SELECT id_usuario FROM usuarios
+             WHERE activo = 1 AND id_rol_fk = 4 AND id_bodega_fk = ?'
+        );
+        $destinos->bind_param('i', $wh);
+        $destinos->execute();
+        $encargados = $destinos->get_result()->fetch_all(MYSQLI_ASSOC);
 
-        foreach ($admins as $a) {
-
+        foreach ($encargados as $encargado) {
             notificar(
                 $db,
-                (int) $a['id_usuario'],
-                'Nueva solicitud recibida',
-                'La solicitud ' . $code . ' fue enviada por ' . $_SESSION['nombre'] . '.',
+                (int) $encargado['id_usuario'],
+                'Nuevo pedido pendiente',
+                'El instructor ' . $_SESSION['nombre'] . ' envió el pedido ' . $code . '. Debes aceptarlo o rechazarlo.',
+                $sid
+            );
+        }
+
+        // El administrador recibe copia para supervisar.
+        $admins = $db->query(
+            'SELECT id_usuario FROM usuarios WHERE activo = 1 AND id_rol_fk = 1'
+        )->fetch_all(MYSQLI_ASSOC);
+        foreach ($admins as $admin) {
+            notificar(
+                $db,
+                (int) $admin['id_usuario'],
+                'Nuevo pedido registrado',
+                'Se creó el pedido ' . $code . ' para la bodega seleccionada.',
                 $sid
             );
         }
@@ -695,7 +812,7 @@ try {
     // APROBAR O RECHAZAR SOLICITUD
     if ($op === 'decisionSolicitud') {
 
-        rol([1, 3]);
+        rol([1, 4]);
 
         $sid = (int) ($_POST['id'] ?? 0);
         $decision = $_POST['decision'] ?? '';
@@ -724,107 +841,19 @@ try {
             resp(false, 'Solicitud inexistente o ya revisada.');
         }
 
-        if ($decision === 'Aprobada') {
-
-            $d = $db->prepare(
-                'SELECT
-                    sd.id_item_fk,
-                    sd.cantidad,
-                    i.nombre,
-                    i.stock,
-                    i.stock_reservado
-                FROM solicitud_detalles sd
-                JOIN inventario i ON i.id_item = sd.id_item_fk
-                WHERE sd.id_solicitud_fk = ?
-                FOR UPDATE'
+        if ($role === 4) {
+            $asig = $db->prepare(
+                'SELECT id_bodega_fk FROM usuarios WHERE id_usuario = ? AND activo = 1'
             );
-
-            $d->bind_param('i', $sid);
-            $d->execute();
-
-            $lines = $d->get_result()->fetch_all(MYSQLI_ASSOC);
-
-            foreach ($lines as $ln) {
-
-                $qty = (float) $ln['cantidad'];
-                $available = (float) $ln['stock'] - (float) $ln['stock_reservado'];
-
-                if ($qty > $available) {
-                    $db->rollback();
-                    resp(false, 'No hay stock disponible suficiente para reservar: ' . $ln['nombre']);
-                }
-
-                $up = $db->prepare(
-                    'UPDATE inventario
-                    SET stock_reservado = stock_reservado + ?
-                    WHERE id_item = ?'
-                );
-
-                $up->bind_param('di', $qty, $ln['id_item_fk']);
-                $up->execute();
-
-                $ad = $db->prepare(
-                    'UPDATE solicitud_detalles
-                    SET cantidad_autorizada = cantidad
-                    WHERE id_solicitud_fk = ?
-                    AND id_item_fk = ?'
-                );
-
-                $ad->bind_param('ii', $sid, $ln['id_item_fk']);
-                $ad->execute();
+            $asig->bind_param('i', $uid);
+            $asig->execute();
+            $miBodega = $asig->get_result()->fetch_assoc();
+            if (!$miBodega || (int)$miBodega['id_bodega_fk'] !== (int)$req['id_bodega_fk']) {
+                $db->rollback();
+                resp(false, 'No puedes revisar pedidos de otra bodega.');
             }
         }
 
-        $st = $db->prepare(
-            'UPDATE solicitudes
-            SET estado = ?,
-                observacion_coordinador = NULLIF(?, \'\'),
-                id_usuario_revisa_fk = ?,
-                fecha_actualizacion = NOW()
-            WHERE id_solicitud = ?'
-        );
-
-        $st->bind_param('ssii', $decision, $obs, $uid, $sid);
-        $st->execute();
-
-        $db->commit();
-
-        notificar(
-            $db,
-            (int) $req['id_usuario_fk'],
-            'Solicitud ' . $decision,
-            'Tu solicitud SOL-' . str_pad((string) $sid, 5, '0', STR_PAD_LEFT) .
-            ' fue ' . strtolower($decision) .
-            ($obs ? ' | Observación: ' . $obs : ''),
-            $sid
-        );
-
-        if ($decision === 'Aprobada') {
-
-            $bodegas = $db->prepare(
-                'SELECT id_usuario
-                FROM usuarios
-                WHERE activo = 1
-                AND id_rol_fk = 4
-                AND id_bodega_fk = ?'
-            );
-
-            $bodegas->bind_param('i', $req['id_bodega_fk']);
-            $bodegas->execute();
-
-            $destinos = $bodegas->get_result()->fetch_all(MYSQLI_ASSOC);
-
-            foreach ($destinos as $b) {
-
-                notificar(
-                    $db,
-                    (int) $b['id_usuario'],
-                    'Solicitud autorizada para preparar',
-                    'La solicitud SOL-' . str_pad((string) $sid, 5, '0', STR_PAD_LEFT) . ' fue autorizada.',
-                    $sid
-                );
-            }
-        }
 
         resp(true, 'Solicitud ' . $decision . ' y notificación enviada.');
     }
@@ -839,7 +868,7 @@ try {
         $db->begin_transaction();
 
         $s = $db->prepare(
-            'SELECT estado
+            'SELECT estado, id_bodega_fk
             FROM solicitudes
             WHERE id_solicitud = ?
             FOR UPDATE'
@@ -853,6 +882,19 @@ try {
         if (!$row || $row['estado'] !== 'Aprobada') {
             $db->rollback();
             resp(false, 'Solo se pueden entregar solicitudes aprobadas.');
+        }
+
+        if ($role === 4) {
+            $asig = $db->prepare(
+                'SELECT id_bodega_fk FROM usuarios WHERE id_usuario = ? AND activo = 1'
+            );
+            $asig->bind_param('i', $uid);
+            $asig->execute();
+            $miBodega = $asig->get_result()->fetch_assoc();
+            if (!$miBodega || (int)$miBodega['id_bodega_fk'] !== (int)$row['id_bodega_fk']) {
+                $db->rollback();
+                resp(false, 'No puedes entregar pedidos de otra bodega.');
+            }
         }
 
         $d = $db->prepare(
@@ -1011,6 +1053,323 @@ try {
         )->fetch_all(MYSQLI_ASSOC);
 
         resp(true, 'Movimientos', $rows);
+    }
+
+
+    // ==================== MÓDULO DE PRODUCCIÓN ====================
+
+    // CONSULTAR ARTÍCULOS DISPONIBLES PARA RECETAS
+    if ($op === 'catalogosProduccion') {
+
+        rol([1, 4]);
+
+        $rows = $db->query(
+            'SELECT id_item, codigo, nombre, tipo, unidad, stock,
+                    stock_reservado, (stock - stock_reservado) AS stock_disponible,
+                    id_bodega_fk
+             FROM inventario
+             WHERE activo = 1
+             ORDER BY nombre'
+        )->fetch_all(MYSQLI_ASSOC);
+
+        resp(true, 'Artículos para producción', $rows);
+    }
+
+    // LISTAR RECETAS Y SUS INGREDIENTES
+    if ($op === 'listarRecetas') {
+
+        rol([1, 4]);
+
+        $recetas = $db->query(
+            'SELECT r.id_receta, r.id_producto_fk, r.nombre, r.descripcion,
+                    r.activo, i.nombre AS producto, i.unidad,
+                    i.id_bodega_fk, b.nombre AS bodega
+             FROM recetas r
+             JOIN inventario i ON i.id_item = r.id_producto_fk
+             LEFT JOIN bodegas b ON b.id_bodega = i.id_bodega_fk
+             WHERE r.activo = 1
+             ORDER BY r.nombre'
+        )->fetch_all(MYSQLI_ASSOC);
+
+        foreach ($recetas as &$receta) {
+            $st = $db->prepare(
+                'SELECT rd.id_detalle, rd.id_insumo_fk, rd.cantidad,
+                        i.nombre AS insumo, i.unidad,
+                        i.stock, i.stock_reservado,
+                        (i.stock - i.stock_reservado) AS stock_disponible
+                 FROM receta_detalles rd
+                 JOIN inventario i ON i.id_item = rd.id_insumo_fk
+                 WHERE rd.id_receta_fk = ?
+                 ORDER BY i.nombre'
+            );
+            $st->bind_param('i', $receta['id_receta']);
+            $st->execute();
+            $receta['ingredientes'] = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+        }
+        unset($receta);
+
+        resp(true, 'Recetas', $recetas);
+    }
+
+    // CREAR O ACTUALIZAR RECETA
+    if ($op === 'guardarReceta') {
+
+        rol([1, 4]);
+
+        $idReceta = (int) ($_POST['id_receta'] ?? 0);
+        $producto = (int) ($_POST['producto'] ?? 0);
+        $nombre = trim($_POST['nombre'] ?? '');
+        $descripcion = trim($_POST['descripcion'] ?? '');
+        $ingredientes = $_POST['ingredientes'] ?? [];
+
+        if ($producto <= 0 || $nombre === '' || !is_array($ingredientes) || !count($ingredientes)) {
+            resp(false, 'Completa el producto, nombre y agrega al menos un ingrediente.');
+        }
+
+        $db->begin_transaction();
+
+        $checkProducto = $db->prepare(
+            'SELECT id_item FROM inventario
+             WHERE id_item = ? AND activo = 1'
+        );
+        $checkProducto->bind_param('i', $producto);
+        $checkProducto->execute();
+
+        if (!$checkProducto->get_result()->fetch_assoc()) {
+            $db->rollback();
+            resp(false, 'El producto seleccionado no existe o está inactivo.');
+        }
+
+        if ($idReceta > 0) {
+            $checkReceta = $db->prepare(
+                'SELECT id_receta FROM recetas WHERE id_receta = ? AND activo = 1'
+            );
+            $checkReceta->bind_param('i', $idReceta);
+            $checkReceta->execute();
+
+            if (!$checkReceta->get_result()->fetch_assoc()) {
+                $db->rollback();
+                resp(false, 'La receta que intentas modificar no existe.');
+            }
+
+            $up = $db->prepare(
+                'UPDATE recetas SET id_producto_fk = ?, nombre = ?, descripcion = ?
+                 WHERE id_receta = ?'
+            );
+            $up->bind_param('issi', $producto, $nombre, $descripcion, $idReceta);
+            $up->execute();
+
+            $del = $db->prepare('DELETE FROM receta_detalles WHERE id_receta_fk = ?');
+            $del->bind_param('i', $idReceta);
+            $del->execute();
+        } else {
+            $ins = $db->prepare(
+                'INSERT INTO recetas(id_producto_fk, nombre, descripcion)
+                 VALUES(?, ?, NULLIF(?, \'\'))'
+            );
+            $ins->bind_param('iss', $producto, $nombre, $descripcion);
+            $ins->execute();
+            $idReceta = $ins->insert_id;
+        }
+
+        $detalle = $db->prepare(
+            'INSERT INTO receta_detalles(id_receta_fk, id_insumo_fk, cantidad)
+             VALUES(?, ?, ?)'
+        );
+
+        $vistos = [];
+        $cantidadValida = 0;
+
+        foreach ($ingredientes as $it) {
+            $idInsumo = (int) ($it['id'] ?? 0);
+            $cantidad = (float) ($it['cantidad'] ?? 0);
+
+            if ($idInsumo <= 0 || $cantidad <= 0 || $idInsumo === $producto || isset($vistos[$idInsumo])) {
+                continue;
+            }
+
+            $checkInsumo = $db->prepare(
+                'SELECT id_item FROM inventario
+                 WHERE id_item = ? AND activo = 1'
+            );
+            $checkInsumo->bind_param('i', $idInsumo);
+            $checkInsumo->execute();
+
+            if (!$checkInsumo->get_result()->fetch_assoc()) {
+                continue;
+            }
+
+            $detalle->bind_param('iid', $idReceta, $idInsumo, $cantidad);
+            $detalle->execute();
+            $vistos[$idInsumo] = true;
+            $cantidadValida++;
+        }
+
+        if (!$cantidadValida) {
+            $db->rollback();
+            resp(false, 'Agrega ingredientes válidos con cantidades mayores que cero.');
+        }
+
+        $db->commit();
+        resp(true, $idReceta > 0 ? 'Receta guardada correctamente.' : 'Receta creada correctamente.', [
+            'id_receta' => $idReceta
+        ]);
+    }
+
+    // DESACTIVAR RECETA
+    if ($op === 'eliminarReceta') {
+
+        rol([1, 4]);
+
+        $idReceta = (int) ($_POST['id_receta'] ?? 0);
+        if ($idReceta <= 0) {
+            resp(false, 'Receta no válida.');
+        }
+
+        $st = $db->prepare('UPDATE recetas SET activo = 0 WHERE id_receta = ?');
+        $st->bind_param('i', $idReceta);
+        $st->execute();
+
+        if (!$st->affected_rows) {
+            resp(false, 'No se encontró la receta o ya estaba desactivada.');
+        }
+
+        resp(true, 'Receta desactivada correctamente.');
+    }
+
+    // REGISTRAR PRODUCCIÓN Y ACTUALIZAR INVENTARIO
+    if ($op === 'registrarProduccion') {
+
+        rol([1, 4]);
+
+        $idReceta = (int) ($_POST['id_receta'] ?? 0);
+        $cantidadProducida = (float) ($_POST['cantidad'] ?? 0);
+        $observacion = trim($_POST['observacion'] ?? '');
+
+        if ($idReceta <= 0 || $cantidadProducida <= 0) {
+            resp(false, 'Selecciona una receta e indica una cantidad producida mayor que cero.');
+        }
+
+        $db->begin_transaction();
+
+        $st = $db->prepare(
+            'SELECT r.id_receta, r.nombre AS receta, r.id_producto_fk,
+                    i.nombre AS producto, i.stock, i.id_bodega_fk
+             FROM recetas r
+             JOIN inventario i ON i.id_item = r.id_producto_fk
+             WHERE r.id_receta = ? AND r.activo = 1 AND i.activo = 1
+             FOR UPDATE'
+        );
+        $st->bind_param('i', $idReceta);
+        $st->execute();
+        $receta = $st->get_result()->fetch_assoc();
+
+        if (!$receta) {
+            $db->rollback();
+            resp(false, 'La receta no existe o está inactiva.');
+        }
+
+        $det = $db->prepare(
+            'SELECT rd.id_insumo_fk, rd.cantidad, i.nombre,
+                    i.stock, i.stock_reservado, i.activo
+             FROM receta_detalles rd
+             JOIN inventario i ON i.id_item = rd.id_insumo_fk
+             WHERE rd.id_receta_fk = ?
+             FOR UPDATE'
+        );
+        $det->bind_param('i', $idReceta);
+        $det->execute();
+        $ingredientes = $det->get_result()->fetch_all(MYSQLI_ASSOC);
+
+        if (!$ingredientes) {
+            $db->rollback();
+            resp(false, 'La receta no tiene ingredientes registrados.');
+        }
+
+        // La cantidad de cada ingrediente en la receta corresponde a una unidad del producto.
+        foreach ($ingredientes as $it) {
+            $necesario = (float) $it['cantidad'] * $cantidadProducida;
+            $disponible = (float) $it['stock'] - (float) $it['stock_reservado'];
+
+            if (!(bool) $it['activo'] || $necesario > $disponible) {
+                $db->rollback();
+                resp(false, 'Stock insuficiente de ' . $it['nombre'] .
+                    '. Necesitas ' . $necesario . ' y tienes ' . $disponible . ' disponibles.');
+            }
+        }
+
+        $insertProd = $db->prepare(
+            'INSERT INTO producciones
+             (id_receta_fk, id_usuario_fk, cantidad_producida, observacion)
+             VALUES (?, ?, ?, NULLIF(?, \'\'))'
+        );
+        $insertProd->bind_param('iids', $idReceta, $uid, $cantidadProducida, $observacion);
+        $insertProd->execute();
+        $idProduccion = $insertProd->insert_id;
+
+        foreach ($ingredientes as $it) {
+            $idInsumo = (int) $it['id_insumo_fk'];
+            $necesario = (float) $it['cantidad'] * $cantidadProducida;
+
+            $upInsumo = $db->prepare(
+                'UPDATE inventario SET stock = stock - ? WHERE id_item = ?'
+            );
+            $upInsumo->bind_param('di', $necesario, $idInsumo);
+            $upInsumo->execute();
+
+            $movSalida = $db->prepare(
+                "INSERT INTO movimientos(id_item_fk, id_usuario_fk, tipo, cantidad, detalle)
+                 VALUES(?, ?, 'Salida', ?, ?)"
+            );
+            $detalleSalida = 'Consumo para producción #' . $idProduccion .
+                ' - ' . $receta['producto'];
+            $movSalida->bind_param('iids', $idInsumo, $uid, $necesario, $detalleSalida);
+            $movSalida->execute();
+        }
+
+        $idProducto = (int) $receta['id_producto_fk'];
+        $upProducto = $db->prepare(
+            'UPDATE inventario SET stock = stock + ? WHERE id_item = ? AND activo = 1'
+        );
+        $upProducto->bind_param('di', $cantidadProducida, $idProducto);
+        $upProducto->execute();
+
+        $movEntrada = $db->prepare(
+            "INSERT INTO movimientos(id_item_fk, id_usuario_fk, tipo, cantidad, detalle)
+             VALUES(?, ?, 'Entrada', ?, ?)"
+        );
+        $detalleEntrada = 'Producto terminado de producción #' . $idProduccion;
+        $movEntrada->bind_param('iids', $idProducto, $uid, $cantidadProducida, $detalleEntrada);
+        $movEntrada->execute();
+
+        $db->commit();
+
+        resp(true, 'Producción registrada. Se descontaron los ingredientes y se agregó el producto al inventario.', [
+            'id_produccion' => $idProduccion,
+            'producto' => $receta['producto'],
+            'cantidad_producida' => $cantidadProducida
+        ]);
+    }
+
+    // HISTORIAL DE PRODUCCIONES
+    if ($op === 'listarProducciones') {
+
+        rol([1, 4]);
+
+        $rows = $db->query(
+            'SELECT p.id_produccion, p.cantidad_producida, p.observacion,
+                    p.fecha_produccion, r.nombre AS receta,
+                    i.nombre AS producto, i.unidad,
+                    u.nombre AS usuario, u.apellido
+             FROM producciones p
+             JOIN recetas r ON r.id_receta = p.id_receta_fk
+             JOIN inventario i ON i.id_item = r.id_producto_fk
+             JOIN usuarios u ON u.id_usuario = p.id_usuario_fk
+             ORDER BY p.id_produccion DESC
+             LIMIT 200'
+        )->fetch_all(MYSQLI_ASSOC);
+
+        resp(true, 'Historial de producciones', $rows);
     }
 
     // OPERACIÓN NO RECONOCIDA

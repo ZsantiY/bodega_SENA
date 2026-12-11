@@ -696,7 +696,7 @@ $(function () {
       $content.html(`
         <div class="section-heading">
           <div>
-            <h3>${role === 2 ? 'Mis solicitudes' : 'Solicitudes registradas'}</h3>
+            <h3>${role === 2 ? 'Mis solicitudes' : (role === 4 ? 'Pedidos de mi bodega' : 'Solicitudes registradas')}</h3>
             <p>Seguimiento del flujo de revisión, autorización y entrega.</p>
           </div>
           <button class="btn btn-outline-secondary" id="refreshReq">
@@ -725,7 +725,7 @@ $(function () {
         let actions = '';
 
         if (
-          [1, 3].includes(role) &&
+          [1, 4].includes(role) &&
           ['Pendiente', 'En revisión'].includes(s.estado)
         ) {
           actions = `
@@ -733,13 +733,13 @@ $(function () {
               <button class="btn btn-sm btn-success decision"
                 data-id="${s.id_solicitud}"
                 data-decision="Aprobada">
-                Autorizar
+                Aceptar pedido
               </button>
 
               <button class="btn btn-sm btn-outline-danger decision"
                 data-id="${s.id_solicitud}"
                 data-decision="Rechazada">
-                Rechazar
+                Rechazar pedido
               </button>
             </div>
           `;
